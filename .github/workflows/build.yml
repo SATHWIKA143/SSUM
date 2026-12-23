@@ -18,11 +18,16 @@ jobs:
         run: |
           SETTINGS_FILE=$(find . \( -name "settings.gradle.kts" -o -name "settings.gradle" \) -not -path "./.git/*" -not -path "*/__MACOSX/*" | sort | sed -n '1p')
           if [ -z "$SETTINGS_FILE" ]; then
-            ZIP_FILE=$(find . -maxdepth 3 -name "*.zip" -not -path "./.git/*" | sort | sed -n '1p')
+            # Pick the latest SSUM zip (or latest .zip by natural version sort) so old zips never override new ones
+            ZIP_FILE=$(find . -maxdepth 3 -name "SSUM-Android-APK*.zip" -not -path "./.git/*" | sort -V | tail -n 1)
+            if [ -z "$ZIP_FILE" ]; then
+              ZIP_FILE=$(find . -maxdepth 3 -name "*.zip" -not -path "./.git/*" | sort -V | tail -n 1)
+            fi
             if [ -z "$ZIP_FILE" ]; then
               echo "Error: Could not find settings.gradle.kts or any .zip file."
               exit 1
             fi
+            echo "Using project archive: $ZIP_FILE"
             mkdir -p _extracted
             unzip -o -q "$ZIP_FILE" -d _extracted
             SETTINGS_FILE=$(find _extracted \( -name "settings.gradle.kts" -o -name "settings.gradle" \) -not -path "*/__MACOSX/*" | sort | sed -n '1p')
@@ -65,14 +70,17 @@ jobs:
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "signed=true" >> "$GITHUB_OUTPUT"
             printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "Using private Release Keystore from GitHub Secrets."
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "No Release Secrets found — using persistent app/debug.keystore (consistent signature across updates)."
           fi
 
       - name: Build Signed Release APK
         if: steps.signing.outputs.signed == 'true'
         working-directory: ${{ steps.project.outputs.dir }}
         env:
+          RELEASE_KEYSTORE_FILE: ${{ runner.temp }}/release.jks
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
@@ -83,10 +91,20 @@ jobs:
             -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
             -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
 
-      - name: Build Debug APK
+      - name: Build Persistent-Key Debug APK
         if: steps.signing.outputs.signed != 'true'
         working-directory: ${{ steps.project.outputs.dir }}
         run: gradle assembleDebug --no-daemon
+
+      - name: Verify APK Signature & Print Fingerprint
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name "apksigner" 2>/dev/null | sort -V | tail -n 1)
+          APK_PATH=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
+          echo "Built APK: $APK_PATH"
+          if [ -n "$APKSIGNER" ] && [ -n "$APK_PATH" ]; then
+            "$APKSIGNER" verify --print-certs "$APK_PATH"
+          fi
 
       - name: Clean up Keystore
         if: always()
@@ -107,4 +125,3 @@ jobs:
           name: SSUM-debug-apk
           path: ${{ steps.project.outputs.dir }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
-
